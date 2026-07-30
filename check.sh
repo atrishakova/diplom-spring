@@ -1,6 +1,16 @@
 #!/bin/bash
 
-echo "=== 1. Создание перевода ==="
+echo "========================================="
+echo "    ТЕСТИРОВАНИЕ СЕРВИСА ПЕРЕВОДОВ"
+echo "========================================="
+
+# Проверка контейнера
+if ! docker ps | grep -q money-transfer; then
+    echo "❌ Контейнер money-transfer не запущен!"
+    exit 1
+fi
+
+echo -e "\n=== 1. Создание перевода (50 RUB) ==="
 RESPONSE=$(curl -s -X POST http://localhost:8080/transfer/transfer \
   -H "Content-Type: application/json" \
   -d '{
@@ -13,30 +23,43 @@ RESPONSE=$(curl -s -X POST http://localhost:8080/transfer/transfer \
       "value": 50
     }
   }')
-echo $RESPONSE
 
-OPERATION_ID=$(echo $RESPONSE | grep -o '"operationId":"[^"]*"' | cut -d'"' -f4)
-echo "Operation ID: $OPERATION_ID"
+echo "Ответ: $RESPONSE"
+
+OPERATION_ID=$(echo "$RESPONSE" | grep -o '"operationId":"[^"]*"' | cut -d'"' -f4)
+echo "✅ Operation ID: $OPERATION_ID"
 
 echo -e "\n=== 2. Получение кода ==="
-CODE=$(docker logs money-transfer 2>&1 | grep "code:" | tail -1 | sed -n 's/.*code: \([0-9]*\).*/\1/p')
-echo "Confirmation code: $CODE"
+echo "Смотрим логи:"
+docker logs money-transfer | grep "code:" | tail -3
 
-echo -e "\n=== 3. Подтверждение перевода ==="
-if [ -n "$CODE" ] && [ -n "$OPERATION_ID" ]; then
-    curl -X POST http://localhost:8080/transfer/confirmOperation \
-      -H "Content-Type: application/json" \
-      -d "{
-        \"operationId\": \"$OPERATION_ID\",
-        \"code\": \"$CODE\"
-      }"
+echo ""
+read -p "Введите код подтверждения из логов (4 цифры): " CODE
 
-    echo -e "\n\n=== 4. Логи транзакций ==="
-    docker logs money-transfer | grep -E "PENDING|SUCCESS|FAILED" | tail -3
-else
-    echo "Error: Could not get operation ID or code"
+if [ -z "$CODE" ]; then
+    echo "❌ Код не введен!"
+    exit 1
 fi
 
+echo -e "\n=== 3. Подтверждение ==="
+CONFIRM_RESPONSE=$(curl -s -X POST http://localhost:8080/transfer/confirmOperation \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"operationId\": \"$OPERATION_ID\",
+    \"code\": \"$CODE\"
+  }")
 
-docker cp money-transfer:/app/logs/transactions.log ./transactions.log
-cat transactions.log
+echo "Ответ: $CONFIRM_RESPONSE"
+
+if echo "$CONFIRM_RESPONSE" | grep -q "operationId"; then
+    echo "✅ Успешно!"
+else
+    echo "❌ Ошибка!"
+fi
+
+echo -e "\n=== 4. Логи ==="
+docker logs money-transfer | grep -E "С карты|PENDING|SUCCESS" | tail -3
+
+echo -e "\n========================================="
+echo "    ГОТОВО!"
+echo "========================================="

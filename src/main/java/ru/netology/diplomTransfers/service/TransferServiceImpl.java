@@ -1,9 +1,10 @@
 package ru.netology.diplomTransfers.service;
 
 import jakarta.annotation.PostConstruct;
-import org.springframework.core.io.Resource;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 import ru.netology.diplomTransfers.exception.TransferException;
 import ru.netology.diplomTransfers.logger.TransactionLogger;
@@ -11,6 +12,7 @@ import ru.netology.diplomTransfers.model.ConfirmRequest;
 import ru.netology.diplomTransfers.model.TransferRequest;
 
 import java.io.InputStream;
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
@@ -19,30 +21,40 @@ import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-import org.springframework.beans.factory.annotation.Value;
-
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class TransferServiceImpl implements TransferService {
     private final TransactionLogger transactionLogger;
 
-    // Хранилище балансов карт
-    private final Map<String, Double> cardBalances = new ConcurrentHashMap<>();
-
-    // Хранилище временных данных операций
+    private final Map<String, BigDecimal> cardBalances = new ConcurrentHashMap<>();
     private final Map<String, TransferRequest> pendingOperations = new ConcurrentHashMap<>();
     private final Map<String, String> confirmationCodes = new ConcurrentHashMap<>();
+    private final Map<String, LocalDateTime> operationTimestamps = new ConcurrentHashMap<>();
 
-    private static final double COMMISSION_RATE = 0.01;
-    private static final double MIN_COMMISSION = 10.0;
-    private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    @Value("${transfer.commission.rate:0.01}")
+    private double commissionRate;
+
+    @Value("${transfer.commission.min:10.0}")
+    private double minCommission;
+
+    @Value("${transfer.log.date-format:yyyy-MM-dd HH:mm:ss}")
+    private String dateFormat;
+
+    @Value("${transfer.currency.supported:RUR,RUB}")
+    private String supportedCurrencies;
+
+    @Value("${transfer.confirmation-code.expiration-minutes:5}")
+    private int codeExpirationMinutes;
 
     @Value("classpath:cards.properties")
     private Resource cardsPropertiesFile;
 
+    private DateTimeFormatter dateFormatter;
+
     @PostConstruct
     public void init() {
+        dateFormatter = DateTimeFormatter.ofPattern(dateFormat);
         loadCardBalances();
         log.info("Loaded {} cards from properties file", cardBalances.size());
     }
@@ -57,7 +69,7 @@ public class TransferServiceImpl implements TransferService {
                     String cardNumber = key.substring(5);
                     String balanceStr = props.getProperty(key);
                     try {
-                        double balance = Double.parseDouble(balanceStr);
+                        BigDecimal balance = new BigDecimal(balanceStr);
                         cardBalances.put(cardNumber, balance);
                         log.debug("Loaded card: {} with balance: {}", maskCard(cardNumber), balance);
                     } catch (NumberFormatException e) {
@@ -70,69 +82,48 @@ public class TransferServiceImpl implements TransferService {
         }
     }
 
-
     @Override
     public String createTransfer(TransferRequest request) {
         log.info("Processing transfer from {} to {}",
                 maskCard(request.getCardFromNumber()),
                 maskCard(request.getCardToNumber()));
 
-        // 1. Валидация карты отправителя
-        validateCardNumber(request.getCardFromNumber());
+        // Валидация
+        validateCard(request);
 
-        // 2. Валидация карты получателя
-        validateCardNumber(request.getCardToNumber());
+        // Проверка баланса и расчет комиссии
+        BigDecimal amount = new BigDecimal(request.getAmount().getValue());
+        BigDecimal commission = calculateCommission(amount);
+        BigDecimal totalAmount = amount.add(commission);
 
-        // 3. Проверка, что карты разные
-        if (request.getCardFromNumber().equals(request.getCardToNumber())) {
-            throw new TransferException("Cannot transfer to the same card", 400);
+        String fromCard = request.getCardFromNumber();
+
+        // Получение баланса с блокировкой
+        BigDecimal balance;
+        synchronized (cardBalances) {
+            balance = cardBalances.get(fromCard);
+            if (balance == null) {
+                throw new TransferException("Card not found", 404);
+            }
+            if (balance.compareTo(totalAmount) < 0) {
+                throw new TransferException(String.format(
+                        "Insufficient funds. Required: %s, Available: %s",
+                        totalAmount, balance), 400);
+            }
         }
 
-        // 4. Валидация срока действия
-        validateCardExpiry(request.getCardFromValidTill());
-
-        // 5. Валидация CVV
-        validateCardCVV(request.getCardFromCVV());
-
-        // 6. Проверка суммы
-        if (request.getAmount().getValue() <= 0) {
-            throw new TransferException("Amount must be greater than 0", 400);
-        }
-
-        // 7. Проверка валюты
-        String currency = request.getAmount().getCurrency();
-        if ((!"RUR".equals(currency) && !"RUB".equals(currency))) {
-            throw new TransferException("Unsupported currency. Only RUR and RUB are supported", 400);
-        }
-
-        // 8. Проверка баланса
-        double amount = request.getAmount().getValue();
-        double commission = Math.max(amount * COMMISSION_RATE, MIN_COMMISSION);
-        double totalAmount = amount + commission;
-
-        Double balance = cardBalances.get(request.getCardFromNumber());
-        if (balance == null) {
-            throw new TransferException("Card not found", 404);
-        }
-        if (balance < totalAmount) {
-            throw new TransferException(String.format(
-                    "Insufficient funds. Required: %.2f, Available: %.2f",
-                    totalAmount, balance), 400);
-        }
-
-        // 9. Генерация ID операции и кода подтверждения
+        // Генерация ID операции и кода подтверждения
         String operationId = "op_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         String confirmationCode = String.format("%04d", (int) (Math.random() * 10000));
 
-        // 10. Сохранение операции
+        // Сохранение операции
         pendingOperations.put(operationId, request);
         confirmationCodes.put(operationId, confirmationCode);
+        operationTimestamps.put(operationId, LocalDateTime.now());
 
-        // 11. Логирование
-        logTransaction(request, amount, commission, "PENDING", operationId);
-
-        // В реальном приложении здесь была бы отправка SMS/email
-        log.info("Operation created: {} with code: {}", operationId, confirmationCode);
+        // Логирование
+        logTransaction(request, amount.doubleValue(), commission.doubleValue(), "PENDING", operationId);
+//        log.info("Operation created: {} with code: {}", operationId, confirmationCode);
 
         return operationId;
     }
@@ -144,46 +135,90 @@ public class TransferServiceImpl implements TransferService {
 
         log.info("Confirming operation: {}", operationId);
 
-        // 1. Проверка существования операции
+        // Проверка существования операции
         if (!pendingOperations.containsKey(operationId)) {
             throw new TransferException("Operation not found or already processed", 404);
         }
 
-        // 2. Проверка кода подтверждения
-        if (!confirmationCodes.containsKey(operationId)) {
+        // Проверка срока действия кода
+        LocalDateTime createdAt = operationTimestamps.get(operationId);
+        if (createdAt == null ||
+                createdAt.plusMinutes(codeExpirationMinutes).isBefore(LocalDateTime.now())) {
+            pendingOperations.remove(operationId);
+            confirmationCodes.remove(operationId);
+            operationTimestamps.remove(operationId);
             throw new TransferException("Confirmation code expired", 400);
         }
 
+        // Проверка кода подтверждения
         String expectedCode = confirmationCodes.get(operationId);
         if (!expectedCode.equals(code)) {
-            log.warn("Invalid confirmation code for operation {}. Expected: {}, Got: {}",
-                    operationId, expectedCode, code);
+            log.warn("Invalid confirmation code for operation {}", operationId);
             throw new TransferException("Invalid confirmation code", 400);
         }
 
         TransferRequest transferRequest = pendingOperations.get(operationId);
 
         try {
-            // 3. Выполнение перевода
+            // Выполнение перевода
             executeTransfer(transferRequest);
 
-            // 4. Очистка временных данных
             pendingOperations.remove(operationId);
             confirmationCodes.remove(operationId);
+            operationTimestamps.remove(operationId);
 
             log.info("Transfer confirmed successfully: {}", operationId);
 
             return operationId;
         } catch (Exception e) {
-            double amount = transferRequest.getAmount().getValue();
-            double commission = Math.max(amount * COMMISSION_RATE, MIN_COMMISSION);
-            logTransaction(transferRequest, amount, commission, "FAILED: " + e.getMessage(), operationId);
+            BigDecimal amount = new BigDecimal(transferRequest.getAmount().getValue());
+            BigDecimal commission = calculateCommission(amount);
+            logTransaction(transferRequest, amount.doubleValue(), commission.doubleValue(),
+                    "FAILED: " + e.getMessage(), operationId);
 
-            // Очищаем данные даже при ошибке
             pendingOperations.remove(operationId);
             confirmationCodes.remove(operationId);
+            operationTimestamps.remove(operationId);
 
             throw new TransferException("Transfer failed: " + e.getMessage(), 500);
+        }
+    }
+
+    private void validateCard(TransferRequest request) {
+        String fromCard = request.getCardFromNumber();
+        String toCard = request.getCardToNumber();
+        String validTill = request.getCardFromValidTill();
+        String cvv = request.getCardFromCVV();
+
+        // Валидация номеров карт
+        validateCardNumber(fromCard);
+        validateCardNumber(toCard);
+
+        // Проверка, что карты разные
+        if (fromCard.equals(toCard)) {
+            throw new TransferException("Cannot transfer to the same card", 400);
+        }
+
+        // Проверка, что карта существует
+        if (!cardBalances.containsKey(fromCard) || !cardBalances.containsKey(toCard)) {
+            throw new TransferException("Card not found", 404);
+        }
+
+        // Валидация срока действия
+        validateCardExpiry(validTill);
+
+        // Валидация CVV
+        validateCardCVV(cvv);
+
+        // Проверка суммы
+        if (request.getAmount().getValue() <= 0) {
+            throw new TransferException("Amount must be greater than 0", 400);
+        }
+
+        // Проверка валюты
+        String currency = request.getAmount().getCurrency();
+        if (currency == null || !supportedCurrencies.contains(currency)) {
+            throw new TransferException("Unsupported currency. Supported: " + supportedCurrencies, 400);
         }
     }
 
@@ -194,22 +229,15 @@ public class TransferServiceImpl implements TransferService {
         if (!cardNumber.matches("\\d{16}")) {
             throw new TransferException("Card number must be 16 digits", 400);
         }
-
-        // Проверка, что карта существует в системе
-        if (!cardBalances.containsKey(cardNumber)) {
-            throw new TransferException("Card not found", 404);
-        }
     }
 
     private void validateCardExpiry(String validTill) {
         if (validTill == null || validTill.isEmpty()) {
             throw new TransferException("Expiration date is required", 400);
         }
-
         if (!validTill.matches("\\d{2}/\\d{2}")) {
             throw new TransferException("Invalid date format. Use MM/YY", 400);
         }
-
         try {
             String[] parts = validTill.split("/");
             int month = Integer.parseInt(parts[0]);
@@ -239,55 +267,48 @@ public class TransferServiceImpl implements TransferService {
         }
     }
 
-    private String maskCard(String cardNumber) {
-        if (cardNumber == null || cardNumber.length() < 8) {
-            return cardNumber;
-        }
-        return cardNumber.substring(0, 4) + "****" + cardNumber.substring(cardNumber.length() - 4);
+    private BigDecimal calculateCommission(BigDecimal amount) {
+        BigDecimal commission = amount.multiply(new BigDecimal(commissionRate));
+        BigDecimal minCommissionAmount = new BigDecimal(minCommission);
+        return commission.max(minCommissionAmount);
     }
 
-    private void executeTransfer(TransferRequest request) {
-        double amount = request.getAmount().getValue();
-        double commission = Math.max(amount * COMMISSION_RATE, MIN_COMMISSION);
-        double totalAmount = amount + commission;
+    private synchronized void executeTransfer(TransferRequest request) {
+        BigDecimal amount = new BigDecimal(request.getAmount().getValue());
+        BigDecimal commission = calculateCommission(amount);
+        BigDecimal totalAmount = amount.add(commission);
 
         String fromCard = request.getCardFromNumber();
         String toCard = request.getCardToNumber();
 
-        // Получаем текущие балансы
-        Double fromBalance = cardBalances.get(fromCard);
-        Double toBalance = cardBalances.get(toCard);
+        // Блокировка для атомарного обновления двух балансов
+        synchronized (cardBalances) {
+            BigDecimal fromBalance = cardBalances.get(fromCard);
+            BigDecimal toBalance = cardBalances.get(toCard);
 
-        if (fromBalance == null || toBalance == null) {
-            throw new TransferException("Card not found", 404);
+            if (fromBalance == null || toBalance == null) {
+                throw new TransferException("Card not found", 404);
+            }
+
+            if (fromBalance.compareTo(totalAmount) < 0) {
+                throw new TransferException("Insufficient funds", 400);
+            }
+
+            // Обновление балансов
+            cardBalances.put(fromCard, fromBalance.subtract(totalAmount));
+            cardBalances.put(toCard, toBalance.add(amount));
         }
 
-        // Повторная проверка баланса
-        if (fromBalance < totalAmount) {
-            throw new TransferException("Insufficient funds", 400);
-        }
-
-        // Обновление балансов
-        double newFromBalance = fromBalance - totalAmount;
-        double newToBalance = toBalance + amount;
-
-        cardBalances.put(fromCard, newFromBalance);
-        cardBalances.put(toCard, newToBalance);
-
-        log.debug("Balances updated: {} -> {}, {} -> {}",
-                maskCard(fromCard), newFromBalance,
-                maskCard(toCard), newToBalance);
-
-        // Логирование успешного перевода
-        logTransaction(request, amount, commission, "SUCCESS",
-                "TRANSFER_" + System.currentTimeMillis());
+        // Логирование успешного перевода с исходным operationId
+        logTransaction(request, amount.doubleValue(), commission.doubleValue(),
+                "SUCCESS", "TRANSFER_" + System.currentTimeMillis());
     }
 
     private void logTransaction(TransferRequest request, double amount,
                                 double commission, String status, String operationId) {
         String logEntry = String.format(
                 "%s | С карты: %s на карту: %s | Сумма: %.2f %s | Комиссия: %.2f %s | Статус: %s | ID: %s",
-                LocalDateTime.now().format(DATE_FORMATTER),
+                LocalDateTime.now().format(dateFormatter),
                 maskCard(request.getCardFromNumber()),
                 maskCard(request.getCardToNumber()),
                 amount,
@@ -297,12 +318,13 @@ public class TransferServiceImpl implements TransferService {
                 status,
                 operationId
         );
-
         transactionLogger.log(logEntry);
     }
 
-    // Временный метод для тестов
-    public String getConfirmationCode(String operationId) {
-        return confirmationCodes.get(operationId);
+    private String maskCard(String cardNumber) {
+        if (cardNumber == null || cardNumber.length() < 8) {
+            return cardNumber;
+        }
+        return cardNumber.substring(0, 4) + "****" + cardNumber.substring(cardNumber.length() - 4);
     }
 }

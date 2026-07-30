@@ -1,0 +1,25 @@
+spring:
+  application:
+    name: diplomTransfers
+
+server:
+  port: 8080
+  servlet:
+    context-path: /
+
+transfer:
+  commission:
+    rate: 0.01
+    min: 10.0
+  log:
+    date-format: yyyy-MM-dd HH:mm:ss
+  currency:
+    supported: RUR,RUB
+  confirmation-code:
+    expiration-minutes: 5
+
+logging:
+  level:
+    ru.netology.diplomTransfers: DEBUG
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} - %msg%n"

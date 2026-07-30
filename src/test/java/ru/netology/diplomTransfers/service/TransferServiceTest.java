@@ -1,12 +1,13 @@
 package ru.netology.diplomTransfers.service;
 
-import org.springframework.core.io.Resource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.core.io.ByteArrayResource;
+import org.springframework.core.io.Resource;
 import org.springframework.test.util.ReflectionTestUtils;
 import ru.netology.diplomTransfers.exception.TransferException;
 import ru.netology.diplomTransfers.logger.TransactionLogger;
@@ -14,19 +15,20 @@ import ru.netology.diplomTransfers.model.Amount;
 import ru.netology.diplomTransfers.model.ConfirmRequest;
 import ru.netology.diplomTransfers.model.TransferRequest;
 
-import java.io.ByteArrayInputStream;
-import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
 class TransferServiceTest {
-    @Mock
-    private TransactionLogger transactionLogger;
 
     @Mock
-    private Resource cardsPropertiesFile;
+    private TransactionLogger transactionLogger;
 
     @InjectMocks
     private TransferServiceImpl transferService;
@@ -35,21 +37,23 @@ class TransferServiceTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        // Создаем тестовые данные для properties файла
+        ReflectionTestUtils.setField(transferService, "commissionRate", 0.01);
+        ReflectionTestUtils.setField(transferService, "minCommission", 10.0);
+        ReflectionTestUtils.setField(transferService, "dateFormat", "yyyy-MM-dd HH:mm:ss");
+        ReflectionTestUtils.setField(transferService, "supportedCurrencies", "RUR,RUB");
+        ReflectionTestUtils.setField(transferService, "codeExpirationMinutes", 5);
+
         String testProperties =
                 "card.1234567891234567=100000.0\n" +
-                        "card.1234567812345678=50000.0\n";
+                        "card.1234567812345678=50000.0\n" +
+                        "card.1111222233334444=150000.0\n" +
+                        "card.5555666677778888=75000.0\n";
 
-        InputStream inputStream = new ByteArrayInputStream(testProperties.getBytes());
-        when(cardsPropertiesFile.getInputStream()).thenReturn(inputStream);
+        Resource resource = new ByteArrayResource(testProperties.getBytes());
+        ReflectionTestUtils.setField(transferService, "cardsPropertiesFile", resource);
 
-        // Внедряем mock Resource в сервис
-        ReflectionTestUtils.setField(transferService, "cardsPropertiesFile", cardsPropertiesFile);
-
-        // Инициализируем сервис (загружаем балансы)
         transferService.init();
 
-        // Создаем валидный запрос
         validRequest = new TransferRequest();
         validRequest.setCardFromNumber("1234567891234567");
         validRequest.setCardFromValidTill("12/27");
@@ -63,6 +67,7 @@ class TransferServiceTest {
         String operationId = transferService.createTransfer(validRequest);
         assertNotNull(operationId);
         assertTrue(operationId.startsWith("op_"));
+        verify(transactionLogger, times(1)).log(anyString());
     }
 
     @Test
@@ -122,11 +127,18 @@ class TransferServiceTest {
     }
 
     @Test
-    void confirmOperation_Success() {
+    void createTransfer_NegativeAmount() {
+        validRequest.setAmount(new Amount(-100, "RUR"));
+        assertThrows(TransferException.class,
+                () -> transferService.createTransfer(validRequest));
+    }
+
+    @Test
+    void confirmOperation_Success() throws Exception {
         String operationId = transferService.createTransfer(validRequest);
         assertNotNull(operationId);
 
-        String confirmationCode = transferService.getConfirmationCode(operationId);
+        String confirmationCode = getConfirmationCode(operationId);
         assertNotNull(confirmationCode);
 
         ConfirmRequest confirmRequest = new ConfirmRequest(operationId, confirmationCode);
@@ -134,6 +146,7 @@ class TransferServiceTest {
 
         assertNotNull(result);
         assertEquals(operationId, result);
+        verify(transactionLogger, atLeast(1)).log(anyString());
     }
 
     @Test
@@ -148,7 +161,6 @@ class TransferServiceTest {
     @Test
     void confirmOperation_NotFound() {
         ConfirmRequest confirmRequest = new ConfirmRequest("op_notfound", "0000");
-
         assertThrows(TransferException.class,
                 () -> transferService.confirmOperation(confirmRequest));
     }
@@ -169,5 +181,142 @@ class TransferServiceTest {
 
         assertThrows(TransferException.class,
                 () -> transferService.confirmOperation(confirmRequest));
+    }
+
+    @Test
+    void confirmOperation_ExpiredCode() throws Exception {
+        String operationId = transferService.createTransfer(validRequest);
+        assertNotNull(operationId);
+
+        setOperationTimestamp(operationId, LocalDateTime.now().minusMinutes(6));
+
+        ConfirmRequest confirmRequest = new ConfirmRequest(operationId, "0000");
+        assertThrows(TransferException.class,
+                () -> transferService.confirmOperation(confirmRequest));
+    }
+
+    @Test
+    void confirmOperation_AlreadyConfirmed() {
+        String operationId = transferService.createTransfer(validRequest);
+        String confirmationCode = getConfirmationCode(operationId);
+
+        ConfirmRequest confirmRequest = new ConfirmRequest(operationId, confirmationCode);
+        transferService.confirmOperation(confirmRequest);
+
+        assertThrows(TransferException.class,
+                () -> transferService.confirmOperation(confirmRequest));
+    }
+
+    @Test
+    void testCommissionCalculation() throws Exception {
+        validRequest.setAmount(new Amount(500, "RUR"));
+        String operationId = transferService.createTransfer(validRequest);
+
+        String confirmationCode = getConfirmationCode(operationId);
+        ConfirmRequest confirmRequest = new ConfirmRequest(operationId, confirmationCode);
+        transferService.confirmOperation(confirmRequest);
+
+        BigDecimal fromBalance = getCardBalance("1234567891234567");
+        BigDecimal expected = new BigDecimal("99490");
+        assertEquals(0, expected.compareTo(fromBalance),
+                "Expected: " + expected + ", Actual: " + fromBalance);
+    }
+
+    @Test
+    void testLargeAmountCommission() throws Exception {
+        validRequest.setAmount(new Amount(10000, "RUR"));
+        String operationId = transferService.createTransfer(validRequest);
+
+        String confirmationCode = getConfirmationCode(operationId);
+        ConfirmRequest confirmRequest = new ConfirmRequest(operationId, confirmationCode);
+        transferService.confirmOperation(confirmRequest);
+
+        BigDecimal fromBalance = getCardBalance("1234567891234567");
+        BigDecimal expected = new BigDecimal("89900");
+
+        BigDecimal tolerance = new BigDecimal("0.01");
+        BigDecimal difference = fromBalance.subtract(expected).abs();
+        assertTrue(difference.compareTo(tolerance) <= 0,
+                "Expected: " + expected + ", Actual: " + fromBalance + ", Diff: " + difference);
+    }
+
+    @Test
+    void testConcurrentTransfers() throws Exception {
+        int threadCount = 10;
+        Thread[] threads = new Thread[threadCount];
+        Exception[] exceptions = new Exception[threadCount];
+
+        for (int i = 0; i < threadCount; i++) {
+            final int index = i;
+            threads[i] = new Thread(() -> {
+                try {
+                    TransferRequest request = new TransferRequest();
+                    request.setCardFromNumber("1234567891234567");
+                    request.setCardFromValidTill("12/27");
+                    request.setCardFromCVV("000");
+                    request.setCardToNumber("1234567812345678");
+                    request.setAmount(new Amount(100, "RUR"));
+
+                    String opId = transferService.createTransfer(request);
+                    String code = getConfirmationCode(opId);
+                    transferService.confirmOperation(new ConfirmRequest(opId, code));
+                } catch (Exception e) {
+                    exceptions[index] = e;
+                }
+            });
+            threads[i].start();
+        }
+
+        for (Thread thread : threads) {
+            thread.join();
+        }
+
+        for (Exception e : exceptions) {
+            assertNull(e, "Concurrent operation failed: " + (e != null ? e.getMessage() : ""));
+        }
+
+        BigDecimal finalBalance = getCardBalance("1234567891234567");
+
+        BigDecimal expected = new BigDecimal("98900");
+        assertEquals(0, expected.compareTo(finalBalance),
+                "Expected: " + expected + ", Actual: " + finalBalance);
+    }
+
+    @SuppressWarnings("unchecked")
+    private String getConfirmationCode(String operationId) {
+        try {
+            Field field = transferService.getClass().getDeclaredField("confirmationCodes");
+            field.setAccessible(true);
+            Map<String, String> codes = (Map<String, String>) field.get(transferService);
+            return codes.get(operationId);
+        } catch (Exception e) {
+            fail("Could not get confirmation code: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private void setOperationTimestamp(String operationId, LocalDateTime timestamp) {
+        try {
+            Field field = transferService.getClass().getDeclaredField("operationTimestamps");
+            field.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, LocalDateTime> timestamps = (Map<String, LocalDateTime>) field.get(transferService);
+            timestamps.put(operationId, timestamp);
+        } catch (Exception e) {
+            fail("Could not set timestamp: " + e.getMessage());
+        }
+    }
+
+    private BigDecimal getCardBalance(String cardNumber) {
+        try {
+            Field field = transferService.getClass().getDeclaredField("cardBalances");
+            field.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, BigDecimal> balances = (Map<String, BigDecimal>) field.get(transferService);
+            return balances.get(cardNumber);
+        } catch (Exception e) {
+            fail("Could not get card balance: " + e.getMessage());
+            return BigDecimal.ZERO;
+        }
     }
 }

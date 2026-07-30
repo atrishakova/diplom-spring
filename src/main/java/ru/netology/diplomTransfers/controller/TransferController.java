@@ -8,7 +8,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import ru.netology.diplomTransfers.model.ConfirmRequest;
-import ru.netology.diplomTransfers.model.ErrorResponse;
 import ru.netology.diplomTransfers.model.OperationResponse;
 import ru.netology.diplomTransfers.model.TransferRequest;
 import ru.netology.diplomTransfers.service.TransferService;
@@ -22,44 +21,22 @@ public class TransferController {
 
     @PostMapping("/transfer")
     public ResponseEntity<?> transfer(@RequestBody TransferRequest request) {
-        try {
-            log.info("Received transfer request: from {} to {}, amount: {} {}",
-                    maskCard(request.getCardFromNumber()),
-                    maskCard(request.getCardToNumber()),
-                    request.getAmount().getValue(),
-                    request.getAmount().getCurrency());
+        log.info("Received transfer request: from {} to {}, amount: {} {}",
+                maskCard(request.getCardFromNumber()),
+                maskCard(request.getCardToNumber()),
+                request.getAmount().getValue(),
+                request.getAmount().getCurrency());
 
-            String operationId = transferService.createTransfer(request);
-            return ResponseEntity.ok(new OperationResponse(operationId));
-
-        } catch (Exception e) {
-            log.error("Transfer error: {}", e.getMessage());
-            return ResponseEntity.badRequest()
-                    .body(new ErrorResponse(e.getMessage(), 400));
-        }
+        String operationId = transferService.createTransfer(request);
+        return ResponseEntity.ok(new OperationResponse(operationId));
     }
 
     @PostMapping("/confirmOperation")
     public ResponseEntity<?> confirmOperation(@RequestBody ConfirmRequest request) {
-        try {
-            log.info("Received confirm request for operation: {}", request.getOperationId());
-
-            String operationId = transferService.confirmOperation(request);
-            return ResponseEntity.ok(new OperationResponse(operationId));
-
-        } catch (Exception e) {
-            log.error("Confirm error: {}", e.getMessage());
-
-            if (e.getMessage().contains("not found")) {
-                return ResponseEntity.status(404)
-                        .body(new ErrorResponse(e.getMessage(), 404));
-            }
-
-            return ResponseEntity.badRequest()
-                    .body(new ErrorResponse(e.getMessage(), 400));
-        }
+        log.info("Received confirm request for operation: {}", request.getOperationId());
+        String operationId = transferService.confirmOperation(request);
+        return ResponseEntity.ok(new OperationResponse(operationId));
     }
-
 
     private String maskCard(String cardNumber) {
         if (cardNumber == null || cardNumber.length() < 8) {
